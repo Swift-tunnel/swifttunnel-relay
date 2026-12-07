@@ -1,157 +1,137 @@
 #!/usr/bin/env python3
 """
-V3 UDP Relay Test Script
+Quick SwiftTunnel V3 Relay connectivity smoke test.
 
-Tests the relay server by:
-1. Sending a keepalive (session ID only)
-2. Sending a mock game packet (session ID + IP packet)
-3. Verifying connectivity
+Authenticates (if --ticket/--ticket-file is provided) and sends control-plane
+0xA3 ping frames, failing with exit code 1 unless a matching 0xA4 pong arrives.
 """
 
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import os
 import socket
 import struct
-import random
-import time
 import sys
+import time
+from typing import Optional
 
-def generate_session_id():
-    """Generate random 8-byte session ID"""
-    return random.randbytes(8)
+SESSION_ID_LEN = 8
+AUTH_HELLO_FRAME_TYPE = 0xA1
+AUTH_ACK_FRAME_TYPE = 0xA2
+PING_FRAME_TYPE = 0xA3
+PONG_FRAME_TYPE = 0xA4
 
-def create_mock_ip_udp_packet(dst_ip: str, dst_port: int, payload: bytes) -> bytes:
-    """
-    Create a minimal IPv4 UDP packet for testing.
-    This is what the desktop client would send.
-    """
-    dst_ip_bytes = socket.inet_aton(dst_ip)
-    src_ip_bytes = socket.inet_aton("10.0.0.2")  # Mock client IP
+AUTH_ACK_LABELS = {
+    0: "ok",
+    1: "bad_format",
+    2: "bad_signature",
+    3: "expired",
+    4: "sid_mismatch",
+    5: "server_mismatch",
+    6: "auth_disabled",
+    7: "replay",
+    8: "owner_mismatch",
+    9: "reauth_required",
+}
 
-    # UDP header (8 bytes)
-    src_port = random.randint(10000, 60000)
-    udp_length = 8 + len(payload)
-    udp_header = struct.pack("!HHHH", src_port, dst_port, udp_length, 0)  # checksum=0
 
-    # IP header (20 bytes, no options)
-    version_ihl = 0x45  # IPv4, IHL=5 (20 bytes)
-    dscp_ecn = 0
-    total_length = 20 + udp_length
-    identification = random.randint(0, 65535)
-    flags_fragment = 0x4000  # Don't fragment
-    ttl = 64
-    protocol = 17  # UDP
-    checksum = 0  # We don't need valid checksum for relay
+def session_id_from_ticket(ticket: Optional[str]) -> bytes:
+    if not ticket:
+        return os.urandom(SESSION_ID_LEN)
+    payload_b64 = ticket.split(".", 1)[0]
+    padded = payload_b64 + "=" * (-len(payload_b64) % 4)
+    claims = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+    sid_hex = claims["sid"]
+    if not isinstance(sid_hex, str) or len(sid_hex) != SESSION_ID_LEN * 2:
+        raise ValueError("invalid `sid` claim in ticket")
+    return bytes.fromhex(sid_hex)
 
-    ip_header = struct.pack("!BBHHHBBH4s4s",
-        version_ihl, dscp_ecn, total_length,
-        identification, flags_fragment,
-        ttl, protocol, checksum,
-        src_ip_bytes, dst_ip_bytes
-    )
 
-    return ip_header + udp_header + payload
+def test_relay(relay_host: str, relay_port: int, ticket: Optional[str], timeout_s: float) -> bool:
+    session_id = session_id_from_ticket(ticket)
+    print(f"Testing SwiftTunnel Relay at {relay_host}:{relay_port} (session={session_id.hex()})")
 
-def test_relay(relay_host: str, relay_port: int = 51821):
-    """Test the relay server"""
-    print(f"\n🧪 Testing V3 Relay at {relay_host}:{relay_port}")
-    print("=" * 50)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.settimeout(timeout_s)
+        sock.connect((relay_host, relay_port))
 
-    # Create UDP socket
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.settimeout(5.0)
+        if ticket:
+            token_bytes = ticket.encode("utf-8")
+            hello = (
+                session_id
+                + bytes([AUTH_HELLO_FRAME_TYPE])
+                + struct.pack("!H", len(token_bytes))
+                + token_bytes
+            )
+            sock.send(hello)
+            try:
+                ack = sock.recv(2048)
+            except socket.timeout:
+                print("FAIL: timed out waiting for auth ack (0xA2)")
+                return False
+            if len(ack) < SESSION_ID_LEN + 2 or ack[:SESSION_ID_LEN] != session_id or ack[SESSION_ID_LEN] != AUTH_ACK_FRAME_TYPE:
+                print(f"FAIL: unexpected auth response ({len(ack)} bytes)")
+                return False
+            status = ack[SESSION_ID_LEN + 1]
+            label = AUTH_ACK_LABELS.get(status, f"unknown_{status}")
+            if status != 0:
+                print(f"FAIL: auth rejected (status={status} {label})")
+                return False
+            print("OK: auth accepted")
 
-    session_id = generate_session_id()
-    session_hex = session_id.hex()
-    print(f"Session ID: {session_hex}")
+        seq = 1
+        client_ts_ms = time.monotonic_ns() // 1_000_000
+        ping = session_id + bytes([PING_FRAME_TYPE]) + struct.pack("!IQ", seq, client_ts_ms)
+        t0 = time.monotonic()
+        sock.send(ping)
 
-    # Test 1: Keepalive (just session ID)
-    print("\n📤 Test 1: Sending keepalive...")
-    try:
-        sock.sendto(session_id, (relay_host, relay_port))
-        print("   ✅ Keepalive sent successfully")
-    except Exception as e:
-        print(f"   ❌ Failed to send keepalive: {e}")
-        return False
+        try:
+            resp = sock.recv(2048)
+        except socket.timeout:
+            print("FAIL: timed out waiting for pong (0xA4)")
+            if not ticket:
+                print("Hint: auth-required relays drop unauthenticated pings; pass --ticket or --ticket-file.")
+            return False
 
-    # Test 2: Send mock game packet
-    # Target: 8.8.8.8:53 (Google DNS - just for testing connectivity)
-    print("\n📤 Test 2: Sending mock game packet to 8.8.8.8:53...")
+        rtt_ms = (time.monotonic() - t0) * 1000.0
+        if (
+            len(resp) < SESSION_ID_LEN + 21
+            or resp[:SESSION_ID_LEN] != session_id
+            or resp[SESSION_ID_LEN] != PONG_FRAME_TYPE
+        ):
+            print(f"FAIL: unexpected frame ({len(resp)} bytes)")
+            return False
 
-    # DNS query payload (minimal)
-    dns_query = bytes([
-        0x00, 0x01,  # Transaction ID
-        0x01, 0x00,  # Flags: standard query
-        0x00, 0x01,  # Questions: 1
-        0x00, 0x00,  # Answer RRs
-        0x00, 0x00,  # Authority RRs
-        0x00, 0x00,  # Additional RRs
-        0x07, 0x65, 0x78, 0x61, 0x6d, 0x70, 0x6c, 0x65,  # "example"
-        0x03, 0x63, 0x6f, 0x6d,  # "com"
-        0x00,        # End of name
-        0x00, 0x01,  # Type: A
-        0x00, 0x01,  # Class: IN
-    ])
+        ret_seq, ret_ts = struct.unpack("!IQ", resp[SESSION_ID_LEN + 1 : SESSION_ID_LEN + 13])
+        if ret_seq != seq or ret_ts != client_ts_ms:
+            print("FAIL: pong sequence/timestamp mismatch")
+            return False
 
-    ip_packet = create_mock_ip_udp_packet("8.8.8.8", 53, dns_query)
-    packet = session_id + ip_packet
+        print(f"PASS: received valid pong (RTT={rtt_ms:.2f} ms)")
+        return True
 
-    try:
-        sock.sendto(packet, (relay_host, relay_port))
-        print(f"   ✅ Sent {len(packet)} bytes (8 session + {len(ip_packet)} IP packet)")
-    except Exception as e:
-        print(f"   ❌ Failed to send: {e}")
-        return False
 
-    # Test 3: Try to receive response
-    print("\n📥 Test 3: Waiting for response (5s timeout)...")
-    try:
-        data, addr = sock.recvfrom(1600)
-        if len(data) >= 8:
-            resp_session = data[:8]
-            resp_payload = data[8:]
-            if resp_session == session_id:
-                print(f"   ✅ Received {len(data)} bytes from {addr}")
-                print(f"   ✅ Session ID matches!")
-                print(f"   📦 Payload: {len(resp_payload)} bytes")
-                return True
-            else:
-                print(f"   ⚠️ Session ID mismatch")
-        else:
-            print(f"   ⚠️ Response too short: {len(data)} bytes")
-    except socket.timeout:
-        print("   ⏱️ Timeout - no response (this is OK for keepalive test)")
-        print("   ℹ️  The relay only responds when game server responds")
-    except Exception as e:
-        print(f"   ❌ Error: {e}")
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description="Smoke-test a SwiftTunnel V3 Relay server.")
+    parser.add_argument("host", help="Relay hostname or IP")
+    parser.add_argument("port", nargs="?", type=int, default=51821, help="Relay UDP port (default: 51821)")
+    parser.add_argument("--ticket", default=None, help="Signed relay ticket")
+    parser.add_argument("--ticket-file", default=None, help="File containing a signed relay ticket")
+    parser.add_argument("--timeout", type=float, default=3.0, help="Receive timeout in seconds")
+    args = parser.parse_args(argv)
 
-    # Test 4: Verify relay is listening by checking port
-    print("\n🔍 Test 4: Verifying relay is listening...")
-    try:
-        # Send another keepalive
-        sock.sendto(session_id, (relay_host, relay_port))
-        print("   ✅ Relay is accepting packets on port 51821")
-    except Exception as e:
-        print(f"   ❌ Relay not responding: {e}")
-        return False
+    if args.ticket and args.ticket_file:
+        parser.error("use either --ticket or --ticket-file, not both")
+    ticket = args.ticket.strip() if args.ticket else None
+    if args.ticket_file:
+        with open(args.ticket_file, "r", encoding="utf-8") as fh:
+            ticket = fh.read().strip()
 
-    sock.close()
+    return 0 if test_relay(args.host, args.port, ticket, args.timeout) else 1
 
-    print("\n" + "=" * 50)
-    print("✅ V3 Relay test PASSED - Server is operational")
-    print("=" * 50)
-    return True
-
-def main():
-    if len(sys.argv) < 2:
-        print("Usage: python test-relay.py <relay-host> [port]")
-        print("Example: python test-relay.py 203.0.113.10")
-        print("Example: python test-relay.py 203.0.113.10 51821")
-        sys.exit(1)
-
-    host = sys.argv[1]
-    port = int(sys.argv[2]) if len(sys.argv) > 2 else 51821
-
-    success = test_relay(host, port)
-    sys.exit(0 if success else 1)
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main(sys.argv[1:]))

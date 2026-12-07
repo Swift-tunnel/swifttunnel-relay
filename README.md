@@ -1,74 +1,60 @@
 # SwiftTunnel Relay
 
-High-performance game traffic relay server (UDP + optional TUN offload for UDP/TCP). Inspired by ExitLag/WTFast architecture.
+High-performance game traffic relay server (UDP + optional Linux TUN offload for UDP/TCP). Inspired by ExitLag/WTFast architecture.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 ## Overview
 
-SwiftTunnel Relay provides **~0.5-1ms latency overhead** for game packet forwarding, compared to ~3-5ms with encrypted VPN solutions like WireGuard. It's designed for competitive gaming where every millisecond matters.
+SwiftTunnel Relay provides **sub-millisecond latency overhead** for game packet forwarding with zero encryption overhead, designed for competitive gaming where every millisecond and p99 jitter spike matters.
 
 **Trade-off:** No encryption. Use this when latency is more important than privacy (e.g., gaming on trusted networks).
 
 ## Protocol
 
 ```
-Client → Relay:  [session_id:8][IP packet with destination]
-Client → Relay:  [session_id:8][0xA1][token_len:2][relay_ticket_utf8]
-Client → Relay:  [session_id:8][0xA3][seq:4][client_ts_mono_ms:8]
-Relay → Game:    [UDP payload only]
-Game → Relay:    [UDP response]
-Relay → Client:  [session_id:8][reconstructed IP packet]
-Relay → Client:  [session_id:8][0xA2][status]
-Relay → Client:  [session_id:8][0xA4][seq:4][client_ts_mono_ms:8][server_rx_ts_mono_ms:8]
+Client -> Relay:  [session_id:8][IPv4 packet with destination]
+Client -> Relay:  [session_id:8][0xA1][token_len:2][relay_ticket_utf8]
+Client -> Relay:  [session_id:8][0xA3][seq:4][client_ts_mono_ms:8]
+Client -> Relay:  [session_id:8][0xA5][rtt_us_be_u32]
+Client -> Relay:  [session_id:8][0xA6][req_id:2][host_count:1][(len:1, host)*]
+Relay -> Game:    [UDP payload only]
+Game -> Relay:    [UDP response]
+Relay -> Client:  [session_id:8][reconstructed IPv4 packet]
+Relay -> Client:  [session_id:8][0xA2][status]
+Relay -> Client:  [session_id:8][0xA4][seq:4][client_ts_mono_ms:8][server_rx_ts_mono_ms:8]
+Relay -> Client:  [session_id:8][0xA7][req_id:2][answer_count:1][(len:1, host, ip_count:1, ipv4*)*]
 ```
 
-The `Relay → Game` / `Game → Relay` lines above describe the default user-space UDP datapath. When `RELAY_TUN_UDP=true`, the client-facing framing stays the same, but the relay forwards the full inner IPv4 packet through the Linux TUN device instead of extracting bare UDP payloads.
+The `Relay -> Game` / `Game -> Relay` lines describe the default user-space UDP datapath. When `RELAY_TUN_UDP=true`, the client-facing framing stays the same, but the relay forwards the full inner IPv4 packet through the Linux TUN device (`swifttun0`) instead of per-flow UDP sockets.
 
-The relay:
-1. Receives packets prefixed with an 8-byte session ID
-2. Parses the IP packet to extract destination address
-3. Forwards just the UDP payload to the game server
-4. Reconstructs IP packets for responses (with proper NAT address swapping)
-5. Returns responses prefixed with the session ID
-6. Optionally verifies signed relay tickets and binds authenticated `user_id`
+## Architecture
 
-Concurrency note:
-- Keep the live-map lock order `sessions -> session_traffic`. RX accounting must
-  drop any `session_traffic` `DashMap` guard before mutating `sessions`, or the
-  cleanup/snapshot tasks can deadlock the datapath and stop draining the main
-  UDP socket.
+Both `v2` (default) and `v1` share a single modular core:
 
-## Features
-
-- **Ultra-low latency** - No encryption overhead
-- **Selectable datapath** - `RELAY_DATAPATH=v1` (tokio per-flow tasks) or `v2` (sharded mio loop)
-- **Lower p99 jitter (v2)** - buffer pool + single TX thread + sharded flow sockets
-- **NAT rebinding resilience** - Handles client IP changes gracefully
-- **Keepalive support** - Prevents NAT timeouts during idle periods
-- **Graceful error recovery** - Transient errors don't kill flows
-- **Bounded channels** - Backpressure prevents OOM (games handle packet loss)
-- **Soft-delete with grace period** - Late packets can revive sessions
-- **RTT/jitter ping (optional)** - ping/pong control frames for benchmarking/telemetry
-- **TUN-backed IP forwarding (optional)** - Routes TCP and, optionally, UDP packets through a Linux TUN device (`RELAY_TCP_ENABLED=true`, `RELAY_TUN_UDP=true`)
-- **Authenticated localhost telemetry API** - `/v1/stats`, `/v1/config`, and `/v1/connections`, served from a dedicated localhost listener so relay telemetry does not depend on the Tokio worker pool
+- **Shared ingress & control plane (`src/ingress.rs`)**: Auth handoff, ping/pong (`0xA3`/`0xA4`), client RTT reports (`0xA5`), bounded cached Roblox DNS resolve (`0xA6`/`0xA7`), keepalives, destination policy, account budgets, and TUN dispatch. Both datapaths run the exact same control plane so features cannot drift.
+- **Offloaded auth worker (`relay-auth`)**: Ed25519 ticket verification runs off the RX hot thread behind a lock-free pre-auth rate limiter (`PendingAuthLimiter`), so signature floods cannot stall gameplay packet forwarding.
+- **Lock-minimized session & budget hot path (`src/session.rs`, `src/account_budget.rs`)**: Traffic counters, packed IPv4 endpoints, auth state, and lease expiry live in atomics directly inside `SessionRecord` (no separate `session_traffic` map, no lock-ordering deadlocks). Steady-state packets hit coherent RX-local caches and lock-free atomic counters with zero write locks and zero mutexes.
+- **Zero-Tokio sharded `v2` datapath (`src/datapath_v2.rs`, `src/pool.rs`)**:
+  - Linux `recvmmsg(MSG_WAITFORONE)` RX batching and `sendmmsg` TX batching (0 us idle overhead, up to 32 packets/syscall under load).
+  - Coalesced shard `Waker::wake()` skipped while a shard is awake.
+  - `EPOLLET`-safe round-robin flow and inbox draining with immediate atomic global flow accounting.
+  - Lock-free, cache-line-aligned LIFO `BufferPool` with lazy OS page allocation (minimal idle RSS, L1/L2 cache reuse) and non-`Copy` RAII `PoolBuf` handles.
+- **Single-thread non-blocking `mio` HTTP server (`src/http_api.rs`)**: Serves both the public `/health` probe (`0.0.0.0:${RELAY_HEALTH_PORT}`) and the localhost authenticated `/v1/*` telemetry API (`127.0.0.1:${RELAY_STATS_PORT}`) with zero threads spawned per connection, strict connection caps, 5-second deadlines, and constant-time bearer token verification.
+- **Unified maintenance thread (`relay-maint`)**: Handles 1-second connection snapshots, 30-second lease/idle session eviction, TUN cleanup, rate-limiter/replay-cache/budget pruning, and 60-second stats logging.
 
 ## Installation
 
 ### From Source
 
 ```bash
-# Clone the repository
 git clone https://github.com/Swift-tunnel/swifttunnel-relay.git
 cd swifttunnel-relay
-
-# Build release binary
 cargo build --release
-
 # Binary will be at target/release/swifttunnel-relay
 ```
 
-### Cross-compile for Linux (from macOS)
+### Cross-compile for Linux
 
 ```bash
 rustup target add x86_64-unknown-linux-gnu
@@ -80,71 +66,45 @@ cargo build --release --target x86_64-unknown-linux-gnu
 ### Basic
 
 ```bash
-# Run on default port 51821
-./swifttunnel-relay
+# Run on default port 51821 (auth required by default)
+RELAY_AUTH_PUBLIC_KEY_B64=... RELAY_SERVER_ID=sg-01 ./swifttunnel-relay
 
-# Run on custom port
-RELAY_PORT=9000 ./swifttunnel-relay
-
-# Enable localhost telemetry API (recommended for server integrations)
+# Enable localhost telemetry API
 RELAY_STATS_TOKEN=change-me RELAY_STATS_PORT=51822 ./swifttunnel-relay
 
-# With debug logging
-RUST_LOG=debug ./swifttunnel-relay
+# Local development without auth (explicit opt-in required)
+RELAY_AUTH_MODE=off RELAY_ALLOW_INSECURE=1 ./swifttunnel-relay
 
-# Print version without binding relay ports
+# Print version without binding ports
 ./swifttunnel-relay --version
 ```
 
 ### Local Latency Probe
 
-Use the bundled control-plane probe to measure relay RTT, jitter, and loss from your machine without tunneling gameplay traffic:
+Measure control-plane RTT, jitter, and loss using `0xA3`/`0xA4` ping/pong frames:
 
 ```bash
-# Single relay
-python3 probe-relay.py <relay-host>
+# Auth-required relay (session_id is automatically derived from the ticket's `sid` claim)
+python3 probe-relay.py --ticket-file /path/to/relay-ticket.txt --icmp --repeat 5 <relay-host>
 
-# Include ICMP baseline and run 10 repeats
-python3 probe-relay.py --icmp --repeat 10 <relay-host>
-
-# Compare multiple relays side by side
-python3 probe-relay.py --icmp <relay-host-a> <relay-host-b> <relay-host-c>
-
-# Auth-required relay
-python3 probe-relay.py --ticket-file /path/to/relay-ticket.txt <relay-host>
+# Quick single-ping smoke test (exits non-zero on timeout or auth failure)
+python3 test-relay.py --ticket-file /path/to/relay-ticket.txt <relay-host>
 ```
-
-This uses the relay's `0xA3`/`0xA4` ping/pong frames, so it measures client-to-relay control-plane RTT and loss. It does not send tunneled DNS/game packets.
 
 ### Relay Datapath Speedtest
 
-Use the bundled relay datapath speedtest when you want to validate real tunneled
-UDP forwarding instead of just relay ping/pong frames.
-
-Run the public UDP server on the destination host:
+Validate real tunneled UDP forwarding with the cookie-gated speedtest tool:
 
 ```bash
+# On destination host (server enforces HMAC address-ownership cookies & hard packet/byte caps)
 python3 relay-speedtest.py server --bind 0.0.0.0 --port 9000
-```
 
-Or install the provided systemd unit:
-
-```bash
-sudo install -d /opt/swifttunnel
-sudo install -m 0755 relay-speedtest.py /opt/swifttunnel/relay-speedtest.py
-sudo install -m 0644 relay-speedtest.service /etc/systemd/system/relay-speedtest.service
-sudo systemctl daemon-reload
-sudo systemctl enable --now relay-speedtest
-```
-
-Run the client from a machine that can already receive UDP replies from the
-relay, for example `Mac -> singapore-03 relay -> singapore-06 speedtest`:
-
-```bash
+# From client
 python3 relay-speedtest.py client \
   --relay-host <relay-host> \
   --target-host <target-host> \
   --target-port 9000 \
+  --ticket-file /path/to/relay-ticket.txt \
   --payload-bytes 1200 \
   --upload-packets 4000 \
   --download-packets 4000 \
@@ -153,358 +113,95 @@ python3 relay-speedtest.py client \
   --timeout-ms 5000
 ```
 
-For auth-required relays, also pass `--ticket` or `--ticket-file`.
-
-This script sends real `[session_id][IPv4 packet]` frames through the relay and
-reports upload/download payload throughput plus packet loss for the actual relay
-datapath. For larger WAN runs, add small pacing gaps plus a wider timeout so
-the harness does not create its own burst loss and falsely implicate the relay.
-
 ### Environment Variables
 
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `RELAY_PORT` | `51821` | UDP port to listen on |
+| `RELAY_HEALTH_PORT` | `8081` | Public unauthenticated HTTP `/health` port (`0` disables) |
 | `RELAY_STATS_PORT` | `51822` | Localhost HTTP telemetry port (`127.0.0.1` only) |
 | `RELAY_STATS_TOKEN` | _(unset)_ | Enables/authenticates localhost telemetry API when set |
-| `RELAY_AUTH_MODE` | `required` | Relay auth mode. `optional` also gates forwarding on a valid ticket. `off` requires `RELAY_ALLOW_INSECURE=1` |
-| `RELAY_AUTH_PUBLIC_KEY_B64` | _(unset)_ | Ed25519 public key (required when auth mode is `optional`/`required`) |
-| `RELAY_SERVER_ID` | _(unset)_ | Server region identifier expected in ticket `srv` claim |
+| `RELAY_AUTH_MODE` | `required` | Relay auth mode. Both `required` and `optional` require a signed ticket; `off` requires `RELAY_ALLOW_INSECURE=1` |
+| `RELAY_AUTH_PUBLIC_KEY_B64` | _(unset)_ | Ed25519 public key (32 bytes, base64/base64url; required when auth != `off`) |
+| `RELAY_SERVER_ID` | _(unset)_ | Server identifier expected in ticket `srv` claim |
 | `RELAY_ALLOW_INSECURE` | _(unset)_ | Must be `1` before `RELAY_AUTH_MODE=off` is accepted |
-| `RELAY_DATAPATH` | `v2` | Datapath: `v1` (tokio per-flow tasks) or `v2` (sharded mio loop) |
-| `RELAY_SHARDS` | _(physical CPU count)_ | Shard count for `v2` (1..256) |
-| `RELAY_V2_POOL_SLOTS` | `8192` | Fixed buffer pool slots for `v2` (512..262144) |
-| `RELAY_V2_SHARD_QUEUE` | `4096` | Per-shard inbound queue depth for `v2` (256..262144) |
-| `RELAY_V2_TX_QUEUE` | `8192` | TX queue depth for `v2` control/data (256..262144) |
-| `RELAY_SOCKET_RCVBUF_BYTES` | `4194304` | `v2` main socket SO_RCVBUF size |
-| `RELAY_SOCKET_SNDBUF_BYTES` | `4194304` | `v2` main socket SO_SNDBUF size |
-| `RELAY_FLOW_RCVBUF_BYTES` | `2097152` | `v2` per-flow socket SO_RCVBUF size |
-| `RELAY_FLOW_SNDBUF_BYTES` | `2097152` | `v2` per-flow socket SO_SNDBUF size |
-| `RELAY_FLOW_CHANNEL_CAPACITY` | `256` | `v1` only: bounded channel size per flow (clamped to 8..4096) |
-| `RELAY_TCP_ENABLED` | `true` | Enable TCP tunneling via TUN device for client API tunneling (Linux only, requires `setup-tun.sh`) |
-| `RELAY_TUN_UDP` | `false` | Forward UDP IPv4 packets through the Linux TUN device instead of per-flow sockets (Linux only, requires `setup-tun.sh`) |
-| `RUST_LOG` | `info` | Log level (trace, debug, info, warn, error) |
+| `RELAY_DATAPATH` | `v2` | Datapath: `v2` (sharded mio, zero-Tokio) or `v1` (Tokio per-flow tasks) |
+| `RELAY_SHARDS` | _(physical CPU count)_ | Shard count for `v2` (`1..=256`) |
+| `RELAY_V2_POOL_SLOTS` | `8192` | Maximum packet buffer pool slots for `v2` (`512..=262144`, lazily allocated) |
+| `RELAY_V2_SHARD_QUEUE` | `4096` | Per-shard inbound queue depth for `v2` (`256..=262144`) |
+| `RELAY_V2_TX_QUEUE` | `8192` | TX queue depth for `v2` control/data (`256..=262144`) |
+| `RELAY_SOCKET_RCVBUF_BYTES` | `4194304` | Main UDP socket `SO_RCVBUF` |
+| `RELAY_SOCKET_SNDBUF_BYTES` | `4194304` | Main UDP socket `SO_SNDBUF` |
+| `RELAY_FLOW_RCVBUF_BYTES` | `524288` | `v2` per-flow socket `SO_RCVBUF` |
+| `RELAY_FLOW_SNDBUF_BYTES` | `524288` | `v2` per-flow socket `SO_SNDBUF` |
+| `RELAY_FLOW_CHANNEL_CAPACITY` | `256` | `v1` only: bounded channel size per flow (`8..=4096`) |
+| `RELAY_TCP_ENABLED` | `false` | Enable TCP tunneling via Linux TUN device (`v3-relay.service` sets `true`; requires `setup-tun.sh`) |
+| `RELAY_TUN_UDP` | `false` | Forward UDP IPv4 packets through Linux TUN device (experimental, keep `false` in production) |
+| `RELAY_DEST_POLICY_MODE` | `observe` | Destination allowlist mode: `off`, `observe`, or `enforce` |
+| `RELAY_DEST_ALLOWLIST_FILE` | _(unset)_ | Path to allowlist generated by `update-dest-allowlist.sh` (required for `enforce`) |
+| `RELAY_DEST_TCP_PORTS` | `80,443` | Comma-separated allowed TCP destination ports on listed networks |
+| `RELAY_ACCOUNT_BUDGET_MODE` | `observe` | Account-wide budget mode: `observe` or `enforce` |
+| `RELAY_ACCOUNT_PACKETS_PER_SECOND` | `0` | Per-account packets/sec limit (`0` = unlimited) |
+| `RELAY_ACCOUNT_BYTES_PER_SECOND` | `0` | Per-account bytes/sec limit (`0` = unlimited) |
+| `RELAY_ACCOUNT_NEW_FLOWS_PER_MINUTE` | `0` | Per-account new flows/min limit (`0` = unlimited) |
+| `RUST_LOG` | `info` | Log level (`trace`, `debug`, `info`, `warn`, `error`) |
 
-### Telemetry Payloads
+### Auth Ack Status Codes (`0xA2`)
 
-When `RELAY_STATS_TOKEN` is set, the localhost stats API exposes:
+- `0` `ok`
+- `1` `bad_format`
+- `2` `bad_signature`
+- `3` `expired`
+- `4` `sid_mismatch`
+- `5` `server_mismatch`
+- `6` `auth_disabled`
+- `7` `replay` (single-use `jti` already seen; logged at `warn`)
+- `8` `owner_mismatch` (session already owned by a different `user_id`; logged at `warn`)
+- `9` `reauth_required` (authenticated session received traffic from a different source endpoint)
 
-- `GET /v1/stats`: traffic counters, pool exhaustion, drop-reason counters, and runtime config.
-- `GET /v1/config`: relay version, datapath, auth mode, server ID, TUN flags, queue sizes, and requested/effective socket buffers.
-- `GET /v1/connections`: session-level connection snapshot.
+### TUN Setup (Linux)
 
-Drop reasons currently include auth, rate limit, capacity, too-small frames, parse, fragment, forbidden destination, TCP-disabled, pool, stale queue, shard queue, TX queue, TUN queue, flow queue, flow create, flow send, and socket send failures. The public datapaths enforce per-source packet/new-session/new-flow buckets plus hard session/flow caps before allocating new relay state.
+Run once per server before enabling `RELAY_TCP_ENABLED=true` or `RELAY_TUN_UDP=true`:
 
-Relay tickets are single-use per `jti` until their expiry window passes; replayed tickets return auth ack status `7` and are logged at warning level. Authenticated sessions only accept ordinary data/keepalive endpoint updates from the same source IP; a different source IP must present a fresh auth frame instead of rewriting `client_addr` with a bare session id.
-
-Reconstructed UDP response packets preserve the IPv4 DSCP/ECN byte from the client packet by default, and per-flow sockets enable `IP_RECVTOS` so future response-side TOS plumbing does not silently collapse QoS/ECN metadata to zero.
-
-### systemd Service
-
-```ini
-# /etc/systemd/system/swifttunnel-relay.service
-[Unit]
-Description=SwiftTunnel UDP Relay
-After=network.target
-
-[Service]
-Type=simple
-ExecStart=/usr/local/bin/swifttunnel-relay
-Environment=RUST_LOG=info
-Environment=RELAY_PORT=51821
-Environment=RELAY_DATAPATH=v2
-Environment=RELAY_STATS_PORT=51822
-Environment=RELAY_STATS_TOKEN=replace-with-long-random-token
-Environment=RELAY_AUTH_MODE=required
-Environment=RELAY_AUTH_PUBLIC_KEY_B64=replace-with-ed25519-public-key
-Environment=RELAY_SERVER_ID=replace-with-server-id
-Environment=RELAY_TUN_UDP=false
-Restart=always
-RestartSec=5
-
-[Install]
-WantedBy=multi-user.target
-```
-
-```bash
-sudo systemctl enable swifttunnel-relay
-sudo systemctl start swifttunnel-relay
-```
-
-## Architecture
-
-### Datapath v1 (tokio per-flow tasks)
-
-```
-┌────────────────────────────────────────────────┐
-│                  Main Task                      │
-│  - Receives from clients on configured port     │
-│  - Parses [session_id][IP packet]               │
-│  - Routes to flow tasks via channels            │
-└───────────────────────┬────────────────────────┘
-                        │
-        ┌───────────────┼───────────────┐
-        ▼               ▼               ▼
-┌───────────────┐ ┌───────────────┐ ┌───────────────┐
-│   Flow Task   │ │   Flow Task   │ │   Flow Task   │
-│ session+game1 │ │ session+game2 │ │ session+game3 │
-│  - Connected  │ │  - Connected  │ │  - Connected  │
-│    socket to  │ │    socket to  │ │    socket to  │
-│    game       │ │    game       │ │    game       │
-└───────────────┘ └───────────────┘ └───────────────┘
-        │               │               │
-        └───────────────┼───────────────┘
-                        ▼
-                ┌───────────────┐
-                │ Response Task │
-                │ Sends back to │
-                │    clients    │
-                └───────────────┘
-```
-
-### Datapath v2 (sharded mio loop)
-
-```
-┌────────────────────────────────────────────────┐
-│                  RX Thread                      │
-│  - Receives from clients on configured port     │
-│  - Parses control + data frames                 │
-│  - Dispatches by session_id -> shard inbox      │
-└───────────────────────┬────────────────────────┘
-                        │
-        ┌───────────────┼───────────────┐
-        ▼               ▼               ▼
-┌───────────────┐ ┌───────────────┐ ┌───────────────┐
-│    Shard 0    │ │    Shard 1    │ │    Shard N    │
-│  - mio poll   │ │  - mio poll   │ │  - mio poll   │
-│  - flow map   │ │  - flow map   │ │  - flow map   │
-└───────────────┴───────────────┴───────────────┘
-                        │
-                        ▼
-                ┌───────────────┐
-                │   TX Thread   │
-                │ Single sender │
-                │  to clients   │
-                └───────────────┘
-```
-
-### TUN-backed UDP offload (optional)
-
-When `RELAY_TUN_UDP=true`, the relay creates a TUN device (`swifttun0`) and forwards full UDP IPv4 packets through the Linux kernel instead of maintaining per-flow UDP sockets in user-space. The client framing stays the same (`[session_id][ip packet]`), but the relay rewrites the inner source IP to a per-session TUN IP and lets the kernel handle routing/NAT on the server side.
-
-This path is currently not recommended for production rollout. Keep
-`RELAY_TUN_UDP=false` unless you are doing a short-lived canary while actively
-measuring latency and jitter.
-
-Fragmented IPv4 packets stay fragment-safe on this path: after the relay rewrites
-the inner source/destination IP, it refreshes the IPv4 header checksum on every
-fragment, updates the transport checksum pseudo-header only on fragment `0`, and
-leaves later fragment payload bytes untouched until the far endpoint reassembles
-the full datagram.
-
-This removes the relay's hottest user-space work:
-- per-flow socket creation and mio registration
-- UDP payload extraction
-- reconstructed response IP packet building
-- repeated checksum rebuilds on the user-space return path
-
-**Setup (run once per server):**
 ```bash
 sudo ./setup-tun.sh
 ```
 
-This enables IP forwarding, configures NAT masquerade for the `10.200.0.0/16` TUN subnet, and adds the FORWARD rules needed for return traffic. The relay now brings `swifttun0` up and reapplies `10.200.0.1/16` on every start, so you no longer need a separate manual `ip addr add ... && ip link set ... up` step after restarts.
+This loads the `tun` module, enables `net.ipv4.ip_forward`, raises `net.core.rmem_max`/`wmem_max` ceilings (without inflating unrelated host sockets' default buffers), configures NAT masquerade for `10.200.0.0/16`, clamps TCP MSS to `1340` (fitting the 1400-byte `swifttun0` MTU), installs ordered FORWARD rules dropping private/loopback/IMDS/CGNAT/multicast/reserved destinations, and installs optional per-destination TCP SYN/connection limits. The relay brings `swifttun0` up with `10.200.0.1/16` on every start and uses O(1) RFC 1624 incremental checksum updates for both unfragmented and fragmented IPv4 packets.
 
-**Experimental enablement only:**
+### Destination Allowlist Updates
+
 ```bash
-# Via systemd drop-in
-sudo mkdir -p /etc/systemd/system/v3-relay.service.d
-echo -e '[Service]\nEnvironment=RELAY_TUN_UDP=true' | sudo tee /etc/systemd/system/v3-relay.service.d/20-tun-udp.conf
-sudo systemctl daemon-reload
-sudo systemctl restart v3-relay
+sudo ./update-dest-allowlist.sh /etc/swifttunnel/dest-allowlist.txt
 ```
 
-**Rollback / production override:**
-```bash
-sudo mkdir -p /etc/systemd/system/v3-relay.service.d
-echo -e '[Service]\nEnvironment=RELAY_TUN_UDP=false' | sudo tee /etc/systemd/system/v3-relay.service.d/90-disable-tun-udp.conf
-sudo systemctl daemon-reload
-sudo systemctl restart v3-relay
-```
+Fetches Roblox's announced IPv4 prefixes (AS22697, AS11281) and AWS CloudFront TCP edge prefixes, validates completeness, and atomically replaces the target file.
 
-### TUN-based TCP forwarding (optional)
+### HTTP Telemetry & Health Endpoints
 
-When `RELAY_TCP_ENABLED=true`, the relay uses the same TUN device (`swifttun0`) to route TCP packets from clients through the Linux kernel's TCP stack. This allows game API calls (HTTPS) to be tunneled alongside UDP gameplay traffic when needed.
+**Public health endpoint** (`http://<relay>:${RELAY_HEALTH_PORT}/health`):
+- Unauthenticated, returns `{"status":"ok","server_id":...,"uptime_seconds":...,"version":...}`.
 
-**Setup (run once per server):**
-```bash
-sudo ./setup-tun.sh
-```
-
-This enables IP forwarding, raises relay UDP socket buffer sysctls, installs FORWARD drops for private, loopback, link-local, multicast, reserved, and CGNAT destinations ahead of the managed outbound ACCEPT rule, configures NAT masquerade for the `10.200.0.0/16` TUN subnet, and adds TCP MSS clamping at 1340 bytes so large API/asset responses fit the relay's 1400-byte `swifttun0` MTU without relying on PMTU discovery. The relay handles the runtime `swifttun0` address/link setup itself on each start.
-
-Run `setup-tun.sh` once per host before starting the relay. The script logs to `/tmp/swifttunnel-setup-tun.log` on failure — do not start the relay without successful TUN/firewall prerequisites.
-
-**Enable:**
-```bash
-# Via systemd drop-in
-sudo mkdir -p /etc/systemd/system/v3-relay.service.d
-echo -e '[Service]\nEnvironment=RELAY_TCP_ENABLED=true' | sudo tee /etc/systemd/system/v3-relay.service.d/20-tcp.conf
-sudo systemctl daemon-reload
-sudo systemctl restart v3-relay
-```
-
-**How it works:**
-1. Client sends `[session_id:8][TCP IPv4 packet]` (same framing as UDP)
-2. Relay assigns each session a unique IP in `10.200.0.0/16`
-3. Rewrites source IP and writes raw packet to TUN device
-4. Linux kernel handles TCP handshake, retransmission, etc.
-5. Response packets read from TUN, source IP restored, sent back to client
-
-**Requirements:** Linux, `/dev/net/tun`, `CAP_NET_ADMIN`
-
-## Client Implementation
-
-To connect to this relay, your client needs to:
-
-1. **Generate a random 8-byte session ID**
-2. **Fetch a short-lived relay ticket** from your control-plane/web API
-3. **Send auth hello**: `[session_id:8][0xA1][token_len:2][ticket_utf8]`
-4. **Wait for auth ack**: `[session_id:8][0xA2][status]`
-5. **(Optional) RTT/jitter ping**: `[session_id:8][0xA3][seq:4][client_ts_mono_ms:8]` → `[session_id:8][0xA4]...`
-6. **Intercept game UDP packets** (e.g., using NDIS, WFP, or iptables)
-7. **Wrap packets**: `[session_id:8][original IP packet]`
-8. **Send to relay server** on configured port
-9. **Receive responses**: `[session_id:8][response IP packet]`
-10. **Inject responses** back to the game
-
-Auth ack status codes:
-- `0` ok
-- `1` bad_format
-- `2` bad_signature
-- `3` expired
-- `4` sid_mismatch
-- `5` server_mismatch
-- `6` auth_disabled
-- `7` replay
-
-**Keepalive:** Send just the session ID (8 bytes, no payload) every 15-20 seconds to maintain NAT bindings.
-
-See the [SwiftTunnel App](https://github.com/Swift-tunnel/swifttunnel-app) for a reference client implementation.
+**Localhost telemetry API** (`http://127.0.0.1:${RELAY_STATS_PORT}`, requires `Authorization: Bearer ${RELAY_STATS_TOKEN}`):
+- `GET /v1/stats` — relay-level traffic counters, rolling bps rates, pool exhaustion, drop-reason breakdown, and runtime config.
+- `GET /v1/config` — runtime datapath, auth, TUN, queue, and effective socket buffer configuration.
+- `GET /v1/connections` — 1-second cached snapshot of live sessions.
+- `GET /v1/dest-policy` — destination allowlist mode, counters, and bounded unlisted `/24` sample.
+- `GET /v1/account-budgets` — per-account packet/byte/flow totals, peaks, p95, breaches, and drops.
 
 ## Firewall
 
 ```bash
-# Open the relay port
+# Relay UDP port
 sudo ufw allow 51821/udp
 
-# Speedtest server port
+# Optional public health check
+sudo ufw allow 8081/tcp
+
+# Optional speedtest server port
 sudo ufw allow 9000/udp
-```
-
-## Monitoring
-
-Stats are logged every 60 seconds:
-
-```
-Stats: in=1234 out=1230 (1.5/1.4 MB), 40 pkt/s, sessions=5, flows=8, dropped=0+0
-```
-
-View logs:
-```bash
-journalctl -u swifttunnel-relay -f
-```
-
-Quick local probe:
-```bash
-python3 probe-relay.py --icmp <relay-host>
-```
-
-### Localhost Telemetry API
-
-When `RELAY_STATS_TOKEN` is configured, relay exposes authenticated HTTP telemetry endpoints on:
-
-`http://127.0.0.1:${RELAY_STATS_PORT}`
-
-Authentication header (required):
-
-`Authorization: Bearer ${RELAY_STATS_TOKEN}`
-
-Available endpoints:
-- `GET /v1/stats` - relay-level counters and rates (card-safe, does not scan live session maps)
-- `GET /v1/config` - runtime datapath/auth/server/socket-buffer configuration
-- `GET /v1/connections` - live session rows (`user_id`, `session_id`, `auth_state`, activity, bytes, endpoint)
-
-Current `user_id` behavior:
-- uses authenticated identity when available
-- otherwise falls back to tunnel source IP/session-derived identity
-
-Example:
-```bash
-curl -s \
-  -H "Authorization: Bearer $RELAY_STATS_TOKEN" \
-  http://127.0.0.1:51822/v1/stats
-
-curl -s \
-  -H "Authorization: Bearer $RELAY_STATS_TOKEN" \
-  http://127.0.0.1:51822/v1/config
-
-curl -s \
-  -H "Authorization: Bearer $RELAY_STATS_TOKEN" \
-  http://127.0.0.1:51822/v1/connections
-```
-
-`/v1/stats` response fields:
-- `version`
-- `timestamp`
-- `active_users` - card-safe approximation that mirrors active session count
-- `active_sessions`
-- `throttled_users`
-- `inbound_bps` - rolling `client -> relay` bytes/sec sampled from recent traffic
-- `outbound_bps` - rolling `relay -> client` bytes/sec sampled from recent traffic
-- `dropped_in`
-- `dropped_out`
-- `dropped_pps`
-- `pool_exhausted` - datapath v2 buffer-pool acquire failures; a non-zero rate
-  means `RELAY_V2_POOL_SLOTS` needs to be raised. Also contributes to
-  `dropped_out`, so the two counters together let you split "queue full" from
-  "pool empty" drops.
-- `drops` - per-reason drop counters for auth, parse, queue, pool, TUN, flow,
-  and socket-send failure paths.
-- `config` - same runtime configuration object returned by `/v1/config`.
-- `tcp_forwarded`
-- `tun_udp_forwarded`
-
-Use `/v1/connections` when you need exact per-session identity details. The stats endpoint intentionally avoids walking the live session map so heartbeat/admin counters stay responsive under load even if detailed connection scans get stuck. `/v1/connections` itself is served from a cached snapshot refreshed once per second, and the localhost HTTP listener now runs on dedicated blocking threads so local observability polling cannot pile up on the Tokio runtime.
-
-## Performance Tuning
-
-For optimal performance on Linux:
-
-```bash
-# Increase UDP buffer sizes (setup-tun.sh persists these for deployed relays)
-sysctl -w net.core.rmem_max=16777216
-sysctl -w net.core.wmem_max=16777216
-sysctl -w net.core.rmem_default=8388608
-sysctl -w net.core.wmem_default=8388608
-
-# Enable BBR congestion control
-sysctl -w net.ipv4.tcp_congestion_control=bbr
-
-# Reduce conntrack timeouts for gaming
-sysctl -w net.netfilter.nf_conntrack_udp_timeout=30
-sysctl -w net.netfilter.nf_conntrack_udp_timeout_stream=60
 ```
 
 ## License
 
 MIT License - see [LICENSE](LICENSE) for details.
-
-## Contributing
-
-Contributions welcome! Please open an issue or PR on [GitHub](https://github.com/Swift-tunnel/swifttunnel-relay).
-
-## Related Projects
-
-- [SwiftTunnel App](https://github.com/Swift-tunnel/swifttunnel-app) - Desktop VPN client with split tunneling
-- [SwiftTunnel Web](https://github.com/evelynwantscookies-ship-it/swifttunnel-web) - Website and dashboard

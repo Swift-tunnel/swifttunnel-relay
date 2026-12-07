@@ -1,11 +1,13 @@
 [Unit]
 Description=SwiftTunnel V3 Relay Server (UDP + TCP)
-Documentation=https://github.com/Swift-tunnel/swifttunnel-app
+Documentation=https://github.com/Swift-tunnel/swifttunnel-relay
 After=network.target
 Wants=network-online.target
 
 [Service]
 Type=simple
+# Set User=swifttunnel once a dedicated service user is provisioned;
+# AmbientCapabilities=CAP_NET_ADMIN already grants the only privilege TUN needs.
 User=root
 ExecStart=/usr/local/bin/swifttunnel-relay
 Restart=always
@@ -22,11 +24,16 @@ Environment=RELAY_DEST_POLICY_MODE=observe
 
 # Security hardening
 NoNewPrivileges=true
-ProtectSystem=full
+ProtectSystem=strict
 ProtectHome=true
+ProtectKernelModules=true
+ProtectControlGroups=true
 PrivateTmp=true
+LockPersonality=true
+RestrictRealtime=true
+MemoryDenyWriteExecute=true
 DeviceAllow=/dev/net/tun rw
-# CAP_NET_ADMIN is redundant under User=root but kept for future privilege-drop migration.
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
 AmbientCapabilities=CAP_NET_ADMIN
 
 # Resource limits

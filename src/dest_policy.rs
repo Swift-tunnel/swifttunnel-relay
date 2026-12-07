@@ -409,7 +409,11 @@ impl DestPolicy {
     }
 
     fn tally(&self, protocol: u8, dst: Ipv4Addr, dst_port: Option<u16>, unlisted: Unlisted) {
-        if self.tick.fetch_add(1, Ordering::Relaxed) % self.sample_every != 0 {
+        if !self
+            .tick
+            .fetch_add(1, Ordering::Relaxed)
+            .is_multiple_of(self.sample_every)
+        {
             return;
         }
         let mut guard = self
