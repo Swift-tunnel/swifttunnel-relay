@@ -44,17 +44,15 @@ fi
 
 # 3. Raise UDP socket buffer ceilings for relay burst handling
 #
-# The relay requests multi-megabyte SO_RCVBUF/SO_SNDBUF values. Some fresh
-# Ubuntu images default net.core.rmem_max/wmem_max to 212992, silently capping
-# the relay to ~416 KiB effective buffers and causing burst loss under load.
+# Only raise *_max ceilings (not *_default) so the relay's explicit
+# SO_RCVBUF/SO_SNDBUF setsockopt calls succeed without inflating every
+# unrelated socket on the host to multi-megabyte buffers.
 cat > /etc/sysctl.d/98-swifttunnel-relay-buffers.conf <<'EOF'
 net.core.rmem_max=16777216
 net.core.wmem_max=16777216
-net.core.rmem_default=8388608
-net.core.wmem_default=8388608
 EOF
 sysctl --system >/dev/null
-echo "[+] Applied relay socket buffer sysctls"
+echo "[+] Applied relay socket buffer max sysctls"
 
 # 4. Detect primary outbound interface
 PRIMARY_IF=$(ip route show default | awk '/default/ {print $5; exit}')
@@ -73,13 +71,10 @@ else
 fi
 
 # 6. TCP MSS clamping to avoid fragmentation through the tunnel
-# This remains TCP-specific; UDP uses the same NAT/FORWARD path but has no MSS.
 # swifttun0 runs at MTU 1400. Use a worst-case IPv4+TCP header budget (60)
 # so large TCP/API asset responses do not rely on PMTU discovery or fragments.
 TCP_MSS=1340
 
-# Remove the old overly-large rule if it exists; otherwise it can match before
-# the safe clamp and still advertise segments too large for swifttun0.
 iptables -t mangle -D FORWARD -p tcp --tcp-flags SYN,RST SYN -s "$TUN_SUBNET" -j TCPMSS --set-mss 1424 2>/dev/null || true
 
 if ! iptables -t mangle -C FORWARD -p tcp --tcp-flags SYN,RST SYN -s "$TUN_SUBNET" -j TCPMSS --set-mss "$TCP_MSS" 2>/dev/null; then
@@ -89,12 +84,13 @@ else
     echo "[=] TCP MSS clamping rule already exists"
 fi
 
-# 7. FORWARD rules — needed when default FORWARD policy is DROP (e.g. UFW)
+# 7. FORWARD rules — deterministic ordering (return traffic, forbidden DROPs, then outbound ACCEPT)
 while iptables -D FORWARD -i "$TUN_DEVICE" -o "$PRIMARY_IF" -s "$TUN_SUBNET" -j ACCEPT 2>/dev/null; do
     :
 done
-echo "[+] Adding managed FORWARD ACCEPT rule for $TUN_DEVICE → $PRIMARY_IF..."
-iptables -I FORWARD 1 -i "$TUN_DEVICE" -o "$PRIMARY_IF" -s "$TUN_SUBNET" -j ACCEPT
+while iptables -D FORWARD -i "$PRIMARY_IF" -o "$TUN_DEVICE" -m state --state RELATED,ESTABLISHED -j ACCEPT 2>/dev/null; do
+    :
+done
 
 FORBIDDEN_FORWARD_DESTS=(
     "0.0.0.0/8"
@@ -111,26 +107,20 @@ for dst in "${FORBIDDEN_FORWARD_DESTS[@]}"; do
     while iptables -D FORWARD -i "$TUN_DEVICE" -d "$dst" -j DROP 2>/dev/null; do
         :
     done
-    echo "[+] Adding FORWARD DROP rule for forbidden destination $dst..."
-    iptables -I FORWARD 1 -i "$TUN_DEVICE" -d "$dst" -j DROP
 done
 
-if ! iptables -C FORWARD -i "$PRIMARY_IF" -o "$TUN_DEVICE" -m state --state RELATED,ESTABLISHED -j ACCEPT 2>/dev/null; then
-    echo "[+] Adding FORWARD ACCEPT rule for return traffic → $TUN_DEVICE..."
-    iptables -I FORWARD 2 -i "$PRIMARY_IF" -o "$TUN_DEVICE" -m state --state RELATED,ESTABLISHED -j ACCEPT
-else
-    echo "[=] FORWARD return traffic rule already exists"
-fi
+# Insert from bottom to top at position 1 so final top-to-bottom order is:
+#   1. Return traffic (PRIMARY_IF -> TUN_DEVICE, RELATED,ESTABLISHED) -> ACCEPT
+#   2..10. Forbidden private/reserved/IMDS destinations from TUN_DEVICE -> DROP
+#   11. Outbound TUN_DEVICE -> PRIMARY_IF -> ACCEPT
+echo "[+] Installing ordered FORWARD rules for $TUN_DEVICE <-> $PRIMARY_IF..."
+iptables -I FORWARD 1 -i "$TUN_DEVICE" -o "$PRIMARY_IF" -s "$TUN_SUBNET" -j ACCEPT
+for dst in "${FORBIDDEN_FORWARD_DESTS[@]}"; do
+    iptables -I FORWARD 1 -i "$TUN_DEVICE" -d "$dst" -j DROP
+done
+iptables -I FORWARD 1 -i "$PRIMARY_IF" -o "$TUN_DEVICE" -m state --state RELATED,ESTABLISHED -j ACCEPT
 
 # 8. Per-destination TCP limits on traffic leaving the TUN
-#
-# Client TCP goes out through the kernel as raw packets, so without a limit one
-# client could aim a SYN flood at any address through this box. Observe is the
-# default: the rules only count, and their packet counters show how often real
-# traffic would have been limited. Read them with
-#     iptables -nvL FORWARD | grep swifttunnel-tcp
-# Once the counters show the thresholds clear real traffic, rerun with
-# TUN_TCP_LIMIT_MODE=enforce. TUN_TCP_LIMIT_MODE=off removes the rules.
 TUN_TCP_LIMIT_MODE="${TUN_TCP_LIMIT_MODE:-observe}"
 TUN_SYN_PER_DST_PER_SEC="${TUN_SYN_PER_DST_PER_SEC:-50}"
 TUN_SYN_PER_DST_BURST="${TUN_SYN_PER_DST_BURST:-100}"
@@ -152,8 +142,6 @@ for value in "$TUN_SYN_PER_DST_PER_SEC" "$TUN_SYN_PER_DST_BURST" "$TUN_CONN_PER_
     esac
 done
 
-# Remove whatever a previous run added, in any mode and with any thresholds,
-# highest rule number first so the numbers stay valid while deleting.
 iptables -L FORWARD -n --line-numbers \
     | awk '/\/\* swifttunnel-tcp-/ {print $1}' \
     | sort -rn \
@@ -169,14 +157,12 @@ else
         action=(-j DROP)
     fi
     echo "[+] Adding per-destination TCP limits ($TUN_TCP_LIMIT_MODE): ${TUN_SYN_PER_DST_PER_SEC} SYN/s (burst ${TUN_SYN_PER_DST_BURST}) and ${TUN_CONN_PER_DST} open connections per destination"
-    # New connections per second to any one address, across every client.
     iptables -I FORWARD 1 -i "$TUN_DEVICE" -s "$TUN_SUBNET" -p tcp --syn \
         -m comment --comment swifttunnel-tcp-syn-rate \
         -m hashlimit --hashlimit-name st_syn_dst --hashlimit-mode dstip \
         --hashlimit-above "${TUN_SYN_PER_DST_PER_SEC}/second" \
         --hashlimit-burst "$TUN_SYN_PER_DST_BURST" \
         ${action[@]+"${action[@]}"}
-    # Open connections to any one address, across every client.
     iptables -I FORWARD 1 -i "$TUN_DEVICE" -s "$TUN_SUBNET" -p tcp --syn \
         -m comment --comment swifttunnel-tcp-conn-count \
         -m connlimit --connlimit-above "$TUN_CONN_PER_DST" --connlimit-mask 32 --connlimit-daddr \
